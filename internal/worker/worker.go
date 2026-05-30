@@ -9,27 +9,25 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/shahzad/logsense/internal/ai"
-	"github.com/shahzad/logsense/internal/db"
-	"github.com/shahzad/logsense/internal/models"
+	"github.com/angelsinghal/logsense/internal/ai"
+	"github.com/angelsinghal/logsense/internal/db"
+	"github.com/angelsinghal/logsense/internal/metrics"
+	"github.com/angelsinghal/logsense/internal/models"
+	"github.com/angelsinghal/logsense/internal/search"
 )
 
-const (
-	ErrorRateThreshold       = 0.05
-	LatencyMultiplierThreshold = 2.0
-	BaselineWindowCount      = 10
-	DrainBatchSize           = 500
-)
+const DrainBatchSize = 500
 
 type Worker struct {
-	PG          *db.PGPool
-	Redis       *db.RedisClient
-	Summarizer  ai.Summarizer
-	interval    time.Duration
-	logger      *slog.Logger
+	PG         *db.PGPool
+	Redis      *db.RedisClient
+	LogSearch  search.LogSearcher
+	Summarizer ai.Summarizer
+	interval   time.Duration
+	logger     *slog.Logger
 }
 
-func New(pg *db.PGPool, redis *db.RedisClient, summarizer ai.Summarizer, interval time.Duration, logger *slog.Logger) *Worker {
+func New(pg *db.PGPool, redis *db.RedisClient, logSearch search.LogSearcher, summarizer ai.Summarizer, interval time.Duration, logger *slog.Logger) *Worker {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -40,6 +38,7 @@ func New(pg *db.PGPool, redis *db.RedisClient, summarizer ai.Summarizer, interva
 	return &Worker{
 		PG:         pg,
 		Redis:      redis,
+		LogSearch:  logSearch,
 		Summarizer: summarizer,
 		interval:   interval,
 		logger:     logger,
@@ -58,12 +57,15 @@ func (w *Worker) Start(ctx context.Context) {
 			w.logger.Info("worker stopped")
 			return
 		case <-ticker.C:
-			w.runCycle(ctx)
+			RunWithRecovery(w.logger, "log_processor", func() {
+				w.runCycle(ctx)
+			})
 		}
 	}
 }
 
 func (w *Worker) runCycle(ctx context.Context) {
+	metrics.WorkerCyclesTotal.Add(1)
 	windowEnd := time.Now().UTC().Truncate(time.Second)
 	windowStart := windowEnd.Add(-w.interval)
 
@@ -91,6 +93,10 @@ func (w *Worker) runCycle(ctx context.Context) {
 			w.logger.Warn("skipping event with empty service_name", "index", i)
 			continue
 		}
+		if event.OrganizationID == "" {
+			w.logger.Warn("skipping event with empty organization_id", "index", i)
+			continue
+		}
 		if event.Timestamp.IsZero() {
 			event.Timestamp = time.Now().UTC()
 		}
@@ -103,32 +109,50 @@ func (w *Worker) runCycle(ctx context.Context) {
 
 	if err := w.PG.BulkInsertLogEvents(ctx, events); err != nil {
 		w.logger.Error("bulk insert log events failed", "error", err, "count", len(events))
+		return
 	}
 
-	byService := groupByService(events)
-	for serviceName, serviceEvents := range byService {
-		metric := aggregate(serviceName, serviceEvents, windowStart, windowEnd)
+	if w.LogSearch != nil && w.LogSearch.Enabled() {
+		if err := w.LogSearch.IndexEvents(ctx, events); err != nil {
+			w.logger.Warn("opensearch index failed", "error", err, "count", len(events))
+		} else {
+			w.logger.Debug("opensearch index complete", "count", len(events))
+		}
+	}
+
+	grouped := groupByTenantAndService(events)
+	for key, serviceEvents := range grouped {
+		metric := aggregate(key.OrganizationID, key.ServiceName, serviceEvents, windowStart, windowEnd)
 
 		if err := w.PG.InsertLogMetric(ctx, metric); err != nil {
-			w.logger.Error("insert log metric failed", "service", serviceName, "error", err)
+			w.logger.Error("insert log metric failed", "organization_id", key.OrganizationID, "service", key.ServiceName, "error", err)
 			continue
 		}
 
 		w.detectAnomalies(ctx, metric)
 	}
 
-	w.logger.Info("worker cycle complete", "events", len(events), "services", len(byService))
+	w.logger.Info("worker cycle complete", "events", len(events), "service_groups", len(grouped))
 }
 
-func groupByService(events []models.LogEvent) map[string][]models.LogEvent {
-	grouped := make(map[string][]models.LogEvent)
+type tenantServiceKey struct {
+	OrganizationID string
+	ServiceName    string
+}
+
+func groupByTenantAndService(events []models.LogEvent) map[tenantServiceKey][]models.LogEvent {
+	grouped := make(map[tenantServiceKey][]models.LogEvent)
 	for _, event := range events {
-		grouped[event.ServiceName] = append(grouped[event.ServiceName], event)
+		key := tenantServiceKey{
+			OrganizationID: event.OrganizationID,
+			ServiceName:    event.ServiceName,
+		}
+		grouped[key] = append(grouped[key], event)
 	}
 	return grouped
 }
 
-func aggregate(serviceName string, events []models.LogEvent, windowStart, windowEnd time.Time) models.LogMetric {
+func aggregate(organizationID, serviceName string, events []models.LogEvent, windowStart, windowEnd time.Time) models.LogMetric {
 	total := len(events)
 	errorCount := 0
 	latencies := make([]float64, 0, total)
@@ -159,44 +183,41 @@ func aggregate(serviceName string, events []models.LogEvent, windowStart, window
 	}
 
 	return models.LogMetric{
-		ServiceName:  serviceName,
-		WindowStart:  windowStart,
-		WindowEnd:    windowEnd,
-		RequestCount: total,
-		ErrorCount:   errorCount,
-		P95LatencyMs: p95,
-		ErrorRate:    errorRate,
+		OrganizationID: organizationID,
+		ServiceName:    serviceName,
+		WindowStart:    windowStart,
+		WindowEnd:      windowEnd,
+		RequestCount:   total,
+		ErrorCount:     errorCount,
+		P95LatencyMs:   p95,
+		ErrorRate:      errorRate,
 	}
 }
 
 func (w *Worker) detectAnomalies(ctx context.Context, metric models.LogMetric) {
-	if metric.ErrorRate > ErrorRateThreshold {
-		rawContext, err := json.Marshal(buildRawContext(metric, "high_error_rate", 0))
-		if err != nil {
-			w.logger.Error("marshal error rate raw context failed", "service", metric.ServiceName, "error", err)
-		} else {
-			w.maybeCreateIncident(ctx, metric, "high_error_rate", rawContext)
-		}
-	}
-
-	baseline, err := w.PG.GetRecentMetricBaseline(ctx, metric.ServiceName, BaselineWindowCount)
+	rules, err := w.PG.ListEnabledAlertRules(ctx, metric.OrganizationID)
 	if err != nil {
-		w.logger.Error("fetch metric baseline failed", "service", metric.ServiceName, "error", err)
+		w.logger.Error("fetch alert rules failed", "error", err)
 		return
 	}
 
-	if baseline > 0 && metric.P95LatencyMs > baseline*LatencyMultiplierThreshold {
-		rawContext, err := json.Marshal(buildRawContext(metric, "high_latency", baseline))
-		if err != nil {
-			w.logger.Error("marshal latency raw context failed", "service", metric.ServiceName, "error", err)
-			return
+	for _, rule := range rules {
+		if !evaluateRule(rule, metric) {
+			continue
 		}
-		w.maybeCreateIncident(ctx, metric, "high_latency", rawContext)
+
+		incidentType := ruleIncidentType(rule.ID)
+		rawContext, err := json.Marshal(buildRuleRawContext(metric, rule))
+		if err != nil {
+			w.logger.Error("marshal alert rule raw context failed", "rule_id", rule.ID, "error", err)
+			continue
+		}
+		w.maybeCreateIncident(ctx, metric, incidentType, rawContext, rule)
 	}
 }
 
-func (w *Worker) maybeCreateIncident(ctx context.Context, metric models.LogMetric, incidentType string, rawContext []byte) {
-	exists, err := w.PG.GetOpenIncidentExists(ctx, metric.ServiceName, incidentType)
+func (w *Worker) maybeCreateIncident(ctx context.Context, metric models.LogMetric, incidentType string, rawContext []byte, rule models.AlertRule) {
+	exists, err := w.PG.GetOpenIncidentExists(ctx, metric.OrganizationID, metric.ServiceName, incidentType)
 	if err != nil {
 		w.logger.Error("check open incident failed", "service", metric.ServiceName, "type", incidentType, "error", err)
 		return
@@ -207,13 +228,14 @@ func (w *Worker) maybeCreateIncident(ctx context.Context, metric models.LogMetri
 	}
 
 	incident := models.Incident{
-		ID:           uuid.NewString(),
-		ServiceName:  metric.ServiceName,
-		IncidentType: incidentType,
-		Status:       models.IncidentStatusOpen,
-		Title:        incidentTitle(metric.ServiceName, incidentType),
-		RawContext:   rawContext,
-		AISummary:    nil,
+		ID:             uuid.NewString(),
+		OrganizationID: metric.OrganizationID,
+		ServiceName:    metric.ServiceName,
+		IncidentType:   incidentType,
+		Status:         models.IncidentStatusOpen,
+		Title:          incidentTitle(metric.ServiceName, rule),
+		RawContext:     rawContext,
+		AISummary:      nil,
 	}
 
 	if err := w.PG.InsertIncident(ctx, incident); err != nil {
@@ -221,11 +243,15 @@ func (w *Worker) maybeCreateIncident(ctx context.Context, metric models.LogMetri
 		return
 	}
 
+	if err := w.PG.EnqueueIncidentNotification(ctx, incident.ID); err != nil {
+		w.logger.Error("enqueue incident notification failed", "incident_id", incident.ID, "error", err)
+	}
+
 	w.logger.Info("incident created", "id", incident.ID, "service", metric.ServiceName, "type", incidentType)
-	w.summarizeIncident(ctx, incident.ID, rawContext)
+	w.summarizeIncident(ctx, incident.OrganizationID, incident.ID, rawContext)
 }
 
-func (w *Worker) summarizeIncident(ctx context.Context, incidentID string, rawContext []byte) {
+func (w *Worker) summarizeIncident(ctx context.Context, organizationID, incidentID string, rawContext []byte) {
 	if w.Summarizer == nil {
 		return
 	}
@@ -236,7 +262,7 @@ func (w *Worker) summarizeIncident(ctx context.Context, incidentID string, rawCo
 		return
 	}
 
-	if err := w.PG.UpdateIncidentSummary(ctx, incidentID, summary); err != nil {
+	if err := w.PG.UpdateIncidentSummary(ctx, organizationID, incidentID, summary); err != nil {
 		w.logger.Error("failed to store ai summary", "incident_id", incidentID, "error", err)
 		return
 	}
@@ -244,9 +270,9 @@ func (w *Worker) summarizeIncident(ctx context.Context, incidentID string, rawCo
 	w.logger.Info("ai summary stored", "incident_id", incidentID)
 }
 
-func buildRawContext(metric models.LogMetric, trigger string, baseline float64) models.IncidentRawContext {
+func buildRuleRawContext(metric models.LogMetric, rule models.AlertRule) models.IncidentRawContext {
 	return models.IncidentRawContext{
-		Trigger:         trigger,
+		Trigger:         string(rule.MetricType),
 		PrimaryService:  metric.ServiceName,
 		RelatedServices: []string{metric.ServiceName},
 		Window: models.IncidentMetricWindow{
@@ -254,27 +280,27 @@ func buildRawContext(metric models.LogMetric, trigger string, baseline float64) 
 			End:   metric.WindowEnd,
 		},
 		Metrics: models.IncidentMetricValues{
-			ErrorRate:            metric.ErrorRate,
-			P95LatencyMs:         metric.P95LatencyMs,
-			BaselineP95LatencyMs: baseline,
-			RequestCount:         metric.RequestCount,
-			ErrorCount:           metric.ErrorCount,
+			ErrorRate:    metric.ErrorRate,
+			P95LatencyMs: metric.P95LatencyMs,
+			RequestCount: metric.RequestCount,
+			ErrorCount:   metric.ErrorCount,
 		},
 		Thresholds: models.IncidentThresholds{
-			MaxErrorRate:      ErrorRateThreshold,
-			LatencyMultiplier: LatencyMultiplierThreshold,
+			MetricType: string(rule.MetricType),
+			Operator:   string(rule.Operator),
+			Threshold:  rule.Threshold,
+		},
+		AlertRule: &models.AlertRuleContext{
+			ID:         rule.ID,
+			Name:       rule.Name,
+			MetricType: string(rule.MetricType),
+			Operator:   string(rule.Operator),
+			Threshold:  rule.Threshold,
 		},
 		DetectedAt: time.Now().UTC(),
 	}
 }
 
-func incidentTitle(serviceName, incidentType string) string {
-	switch incidentType {
-	case "high_error_rate":
-		return "High error rate on " + serviceName
-	case "high_latency":
-		return "High latency on " + serviceName
-	default:
-		return "Anomaly on " + serviceName
-	}
+func incidentTitle(serviceName string, rule models.AlertRule) string {
+	return rule.Name + " on " + serviceName
 }

@@ -16,6 +16,7 @@ const (
 
 type LogEvent struct {
 	ID          string    `json:"id"`
+	OrganizationID string `json:"organization_id,omitempty"`
 	ServiceName string    `json:"service_name"`
 	Level       LogLevel  `json:"level"`
 	Message     string    `json:"message"`
@@ -46,6 +47,7 @@ func (r *IngestLogEventRequest) Validate() error {
 
 type QueuedLogEvent struct {
 	ID          string    `json:"id"`
+	OrganizationID string `json:"organization_id"`
 	ServiceName string    `json:"service_name"`
 	Level       LogLevel  `json:"level"`
 	Message     string    `json:"message"`
@@ -54,9 +56,10 @@ type QueuedLogEvent struct {
 	ReceivedAt  time.Time `json:"received_at"`
 }
 
-func QueuedFromIngest(req IngestLogEventRequest, id string, receivedAt time.Time) QueuedLogEvent {
+func QueuedFromIngest(req IngestLogEventRequest, organizationID, id string, receivedAt time.Time) QueuedLogEvent {
 	return QueuedLogEvent{
 		ID:          id,
+		OrganizationID: organizationID,
 		ServiceName: req.Service,
 		Level:       req.Level,
 		Message:     req.Message,
@@ -73,6 +76,7 @@ func (q QueuedLogEvent) ToLogEvent() LogEvent {
 	}
 	return LogEvent{
 		ID:          q.ID,
+		OrganizationID: q.OrganizationID,
 		ServiceName: q.ServiceName,
 		Level:       q.Level,
 		Message:     q.Message,
@@ -84,6 +88,7 @@ func (q QueuedLogEvent) ToLogEvent() LogEvent {
 
 type LogMetric struct {
 	ID           int64     `json:"id"`
+	OrganizationID string  `json:"organization_id,omitempty"`
 	ServiceName  string    `json:"service_name"`
 	WindowStart  time.Time `json:"window_start"`
 	WindowEnd    time.Time `json:"window_end"`
@@ -108,7 +113,16 @@ type IncidentRawContext struct {
 	Window          IncidentMetricWindow `json:"window"`
 	Metrics         IncidentMetricValues `json:"metrics"`
 	Thresholds      IncidentThresholds   `json:"thresholds"`
+	AlertRule       *AlertRuleContext    `json:"alert_rule,omitempty"`
 	DetectedAt      time.Time            `json:"detected_at"`
+}
+
+type AlertRuleContext struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	MetricType  string  `json:"metric_type"`
+	Operator    string  `json:"operator"`
+	Threshold   float64 `json:"threshold"`
 }
 
 type IncidentMetricWindow struct {
@@ -125,12 +139,14 @@ type IncidentMetricValues struct {
 }
 
 type IncidentThresholds struct {
-	MaxErrorRate      float64 `json:"max_error_rate"`
-	LatencyMultiplier float64 `json:"latency_multiplier"`
+	MetricType string  `json:"metric_type,omitempty"`
+	Operator   string  `json:"operator,omitempty"`
+	Threshold  float64 `json:"threshold,omitempty"`
 }
 
 type Incident struct {
 	ID            string          `json:"id"`
+	OrganizationID string         `json:"organization_id,omitempty"`
 	ServiceName   string          `json:"service_name"`
 	IncidentType  string          `json:"incident_type"`
 	Status        IncidentStatus  `json:"status"`
@@ -142,9 +158,10 @@ type Incident struct {
 }
 
 type HealthResponse struct {
-	Status   string `json:"status"`
-	Postgres string `json:"postgres"`
-	Redis    string `json:"redis"`
+	Status     string `json:"status"`
+	Postgres   string `json:"postgres"`
+	Redis      string `json:"redis"`
+	OpenSearch string `json:"opensearch,omitempty"`
 }
 
 type IngestResponse struct {

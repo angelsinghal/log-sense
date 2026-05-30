@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/shahzad/logsense/internal/models"
+	"github.com/angelsinghal/logsense/internal/models"
 )
 
 var (
@@ -16,7 +16,7 @@ var (
 	ErrIncidentNotOpen  = errors.New("incident not open or not found")
 )
 
-const logEventCols = 7
+const logEventCols = 8
 
 func (p *PGPool) BulkInsertLogEvents(ctx context.Context, events []models.LogEvent) error {
 	if len(events) == 0 {
@@ -29,8 +29,8 @@ func (p *PGPool) BulkInsertLogEvents(ctx context.Context, events []models.LogEve
 	for i, e := range events {
 		base := i*logEventCols + 1
 		placeholders = append(placeholders, fmt.Sprintf(
-			"($%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-			base, base+1, base+2, base+3, base+4, base+5, base+6,
+			"($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+			base, base+1, base+2, base+3, base+4, base+5, base+6, base+7,
 		))
 
 		ts := e.Timestamp
@@ -40,6 +40,7 @@ func (p *PGPool) BulkInsertLogEvents(ctx context.Context, events []models.LogEve
 
 		args = append(args,
 			e.ID,
+			e.OrganizationID,
 			e.ServiceName,
 			string(e.Level),
 			e.Message,
@@ -50,7 +51,7 @@ func (p *PGPool) BulkInsertLogEvents(ctx context.Context, events []models.LogEve
 	}
 
 	query := `
-		INSERT INTO log_events (id, service_name, level, message, latency_ms, status_code, timestamp)
+		INSERT INTO log_events (id, organization_id, service_name, level, message, latency_ms, status_code, timestamp)
 		VALUES ` + strings.Join(placeholders, ",") + `
 		ON CONFLICT (id) DO NOTHING`
 
@@ -64,10 +65,10 @@ func (p *PGPool) BulkInsertLogEvents(ctx context.Context, events []models.LogEve
 func (p *PGPool) InsertLogMetric(ctx context.Context, metric models.LogMetric) error {
 	_, err := p.Pool.Exec(ctx, `
 		INSERT INTO log_metrics (
-			service_name, window_start, window_end,
+			organization_id, service_name, window_start, window_end,
 			request_count, error_count, p95_latency_ms, error_rate
-		) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (service_name, window_start, window_end)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (organization_id, service_name, window_start, window_end)
 		DO UPDATE SET
 			request_count = EXCLUDED.request_count,
 			error_count = EXCLUDED.error_count,
@@ -75,6 +76,7 @@ func (p *PGPool) InsertLogMetric(ctx context.Context, metric models.LogMetric) e
 			error_rate = EXCLUDED.error_rate,
 			created_at = NOW()
 	`,
+		metric.OrganizationID,
 		metric.ServiceName,
 		metric.WindowStart,
 		metric.WindowEnd,
@@ -89,7 +91,7 @@ func (p *PGPool) InsertLogMetric(ctx context.Context, metric models.LogMetric) e
 	return nil
 }
 
-func (p *PGPool) GetRecentMetricBaseline(ctx context.Context, serviceName string, windowCount int) (float64, error) {
+func (p *PGPool) GetRecentMetricBaseline(ctx context.Context, organizationID, serviceName string, windowCount int) (float64, error) {
 	if windowCount <= 0 {
 		windowCount = 10
 	}
@@ -100,29 +102,30 @@ func (p *PGPool) GetRecentMetricBaseline(ctx context.Context, serviceName string
 		FROM (
 			SELECT p95_latency_ms
 			FROM log_metrics
-			WHERE service_name = $1
+			WHERE organization_id = $1 AND service_name = $2
 			ORDER BY window_end DESC
-			LIMIT $2
+			LIMIT $3
 		) recent
-	`, serviceName, windowCount).Scan(&baseline)
+	`, organizationID, serviceName, windowCount).Scan(&baseline)
 	if err != nil {
 		return 0, fmt.Errorf("recent metric baseline: %w", err)
 	}
 	return baseline, nil
 }
 
-func (p *PGPool) GetRecentMetrics(ctx context.Context, limit int) ([]models.LogMetric, error) {
+func (p *PGPool) GetRecentMetrics(ctx context.Context, organizationID string, limit int) ([]models.LogMetric, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 
 	rows, err := p.Pool.Query(ctx, `
-		SELECT id, service_name, window_start, window_end,
+		SELECT id, organization_id, service_name, window_start, window_end,
 		       request_count, error_count, p95_latency_ms, error_rate, created_at
 		FROM log_metrics
+		WHERE organization_id = $1
 		ORDER BY window_end DESC
-		LIMIT $1
-	`, limit)
+		LIMIT $2
+	`, organizationID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("get recent metrics: %w", err)
 	}
@@ -131,16 +134,17 @@ func (p *PGPool) GetRecentMetrics(ctx context.Context, limit int) ([]models.LogM
 	return scanLogMetrics(rows)
 }
 
-func (p *PGPool) GetOpenIncidentExists(ctx context.Context, serviceName, incidentType string) (bool, error) {
+func (p *PGPool) GetOpenIncidentExists(ctx context.Context, organizationID, serviceName, incidentType string) (bool, error) {
 	var exists bool
 	err := p.Pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM incidents
-			WHERE service_name = $1
-			  AND incident_type = $2
+			WHERE organization_id = $1
+			  AND service_name = $2
+			  AND incident_type = $3
 			  AND status = 'open'
 		)
-	`, serviceName, incidentType).Scan(&exists)
+	`, organizationID, serviceName, incidentType).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("get open incident exists: %w", err)
 	}
@@ -155,10 +159,11 @@ func (p *PGPool) InsertIncident(ctx context.Context, incident models.Incident) e
 
 	_, err := p.Pool.Exec(ctx, `
 		INSERT INTO incidents (
-			id, service_name, incident_type, status, title, raw_context, ai_summary
-		) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+			id, organization_id, service_name, incident_type, status, title, raw_context, ai_summary
+		) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
 	`,
 		incident.ID,
+		incident.OrganizationID,
 		incident.ServiceName,
 		incident.IncidentType,
 		status,
@@ -172,10 +177,10 @@ func (p *PGPool) InsertIncident(ctx context.Context, incident models.Incident) e
 	return nil
 }
 
-func (p *PGPool) UpdateIncidentSummary(ctx context.Context, incidentID, summary string) error {
+func (p *PGPool) UpdateIncidentSummary(ctx context.Context, organizationID, incidentID, summary string) error {
 	tag, err := p.Pool.Exec(ctx, `
-		UPDATE incidents SET ai_summary = $2 WHERE id = $1
-	`, incidentID, summary)
+		UPDATE incidents SET ai_summary = $3 WHERE organization_id = $1 AND id = $2
+	`, organizationID, incidentID, summary)
 	if err != nil {
 		return fmt.Errorf("update incident summary: %w", err)
 	}
@@ -185,12 +190,12 @@ func (p *PGPool) UpdateIncidentSummary(ctx context.Context, incidentID, summary 
 	return nil
 }
 
-func (p *PGPool) ResolveIncident(ctx context.Context, incidentID string) error {
+func (p *PGPool) ResolveIncident(ctx context.Context, organizationID, incidentID string) error {
 	tag, err := p.Pool.Exec(ctx, `
 		UPDATE incidents
 		SET status = 'resolved', resolved_at = NOW()
-		WHERE id = $1 AND status = 'open'
-	`, incidentID)
+		WHERE organization_id = $1 AND id = $2 AND status = 'open'
+	`, organizationID, incidentID)
 	if err != nil {
 		return fmt.Errorf("resolve incident: %w", err)
 	}
@@ -200,14 +205,15 @@ func (p *PGPool) ResolveIncident(ctx context.Context, incidentID string) error {
 	return nil
 }
 
-func (p *PGPool) GetIncidents(ctx context.Context) ([]models.Incident, error) {
+func (p *PGPool) GetIncidents(ctx context.Context, organizationID string) ([]models.Incident, error) {
 	rows, err := p.Pool.Query(ctx, `
-		SELECT id, service_name, incident_type, status, title,
+		SELECT id, organization_id, service_name, incident_type, status, title,
 		       raw_context, ai_summary, created_at, resolved_at
 		FROM incidents
+		WHERE organization_id = $1
 		ORDER BY created_at DESC
 		LIMIT 100
-	`)
+	`, organizationID)
 	if err != nil {
 		return nil, fmt.Errorf("get incidents: %w", err)
 	}
@@ -216,9 +222,27 @@ func (p *PGPool) GetIncidents(ctx context.Context) ([]models.Incident, error) {
 	return scanIncidents(rows)
 }
 
-func (p *PGPool) GetIncidentByID(ctx context.Context, id string) (*models.Incident, error) {
+func (p *PGPool) GetIncidentByID(ctx context.Context, organizationID, id string) (*models.Incident, error) {
 	row := p.Pool.QueryRow(ctx, `
-		SELECT id, service_name, incident_type, status, title,
+		SELECT id, organization_id, service_name, incident_type, status, title,
+		       raw_context, ai_summary, created_at, resolved_at
+		FROM incidents
+		WHERE organization_id = $1 AND id = $2
+	`, organizationID, id)
+
+	incident, err := scanIncident(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrIncidentNotFound
+		}
+		return nil, fmt.Errorf("get incident by id: %w", err)
+	}
+	return &incident, nil
+}
+
+func (p *PGPool) GetIncidentByIDUnscoped(ctx context.Context, id string) (*models.Incident, error) {
+	row := p.Pool.QueryRow(ctx, `
+		SELECT id, organization_id, service_name, incident_type, status, title,
 		       raw_context, ai_summary, created_at, resolved_at
 		FROM incidents
 		WHERE id = $1
@@ -229,7 +253,7 @@ func (p *PGPool) GetIncidentByID(ctx context.Context, id string) (*models.Incide
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrIncidentNotFound
 		}
-		return nil, fmt.Errorf("get incident by id: %w", err)
+		return nil, fmt.Errorf("get incident by id unscoped: %w", err)
 	}
 	return &incident, nil
 }
@@ -243,6 +267,7 @@ func scanIncident(row rowScanner) (models.Incident, error) {
 	var status string
 	err := row.Scan(
 		&incident.ID,
+		&incident.OrganizationID,
 		&incident.ServiceName,
 		&incident.IncidentType,
 		&status,
@@ -277,6 +302,7 @@ func scanLogMetrics(rows pgx.Rows) ([]models.LogMetric, error) {
 		var m models.LogMetric
 		if err := rows.Scan(
 			&m.ID,
+			&m.OrganizationID,
 			&m.ServiceName,
 			&m.WindowStart,
 			&m.WindowEnd,

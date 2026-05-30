@@ -10,23 +10,40 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/shahzad/logsense/internal/db"
-	"github.com/shahzad/logsense/internal/models"
+	"github.com/angelsinghal/logsense/internal/db"
+	"github.com/angelsinghal/logsense/internal/metrics"
+	"github.com/angelsinghal/logsense/internal/middleware"
+	"github.com/angelsinghal/logsense/internal/models"
+	"github.com/angelsinghal/logsense/internal/search"
 )
 
 type Handler struct {
-	PG    *db.PGPool
-	Redis *db.RedisClient
+	PG        *db.PGPool
+	Redis     *db.RedisClient
+	LogSearch search.LogSearcher
 }
 
-func NewHandler(pg *db.PGPool, redis *db.RedisClient) *Handler {
+func NewHandler(pg *db.PGPool, redis *db.RedisClient, logSearch search.LogSearcher) *Handler {
 	return &Handler{
-		PG:    pg,
-		Redis: redis,
+		PG:        pg,
+		Redis:     redis,
+		LogSearch: logSearch,
 	}
 }
 
+func (h *Handler) Liveness(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+func (h *Handler) Readiness(c *gin.Context) {
+	h.writeHealth(c, true)
+}
+
 func (h *Handler) Health(c *gin.Context) {
+	h.writeHealth(c, true)
+}
+
+func (h *Handler) writeHealth(c *gin.Context, strict bool) {
 	resp := models.HealthResponse{
 		Status:   "ok",
 		Postgres: "up",
@@ -43,6 +60,16 @@ func (h *Handler) Health(c *gin.Context) {
 		resp.Redis = "down"
 	}
 
+	if h.LogSearch != nil && h.LogSearch.Enabled() {
+		resp.OpenSearch = "up"
+		if err := h.LogSearch.Ping(c.Request.Context()); err != nil {
+			resp.OpenSearch = "down"
+			if strict {
+				resp.Status = "degraded"
+			}
+		}
+	}
+
 	if resp.Postgres == "down" || resp.Redis == "down" {
 		c.JSON(http.StatusServiceUnavailable, resp)
 		return
@@ -52,6 +79,12 @@ func (h *Handler) Health(c *gin.Context) {
 }
 
 func (h *Handler) Ingest(c *gin.Context) {
+	claims := middleware.MustClaims(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
 	var body struct {
 		Service     string  `json:"service"`
 		ServiceName string  `json:"service_name"`
@@ -84,13 +117,14 @@ func (h *Handler) Ingest(c *gin.Context) {
 	}
 
 	event := models.LogEvent{
-		ID:          uuid.NewString(),
-		ServiceName: req.Service,
-		Level:       req.Level,
-		Message:     req.Message,
-		LatencyMs:   req.LatencyMs,
-		StatusCode:  req.StatusCode,
-		Timestamp:   time.Now().UTC(),
+		ID:             uuid.NewString(),
+		OrganizationID: claims.OrganizationID,
+		ServiceName:    req.Service,
+		Level:          req.Level,
+		Message:        req.Message,
+		LatencyMs:      req.LatencyMs,
+		StatusCode:     req.StatusCode,
+		Timestamp:      time.Now().UTC(),
 	}
 
 	payload, err := json.Marshal(event)
@@ -104,11 +138,18 @@ func (h *Handler) Ingest(c *gin.Context) {
 		return
 	}
 
+	metrics.IngestEventsTotal.Add(1)
 	c.JSON(http.StatusAccepted, models.IngestResponse{Queued: true})
 }
 
 func (h *Handler) ListIncidents(c *gin.Context) {
-	incidents, err := h.PG.GetIncidents(c.Request.Context())
+	claims := middleware.MustClaims(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	incidents, err := h.PG.GetIncidents(c.Request.Context(), claims.OrganizationID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list incidents"})
 		return
@@ -120,13 +161,19 @@ func (h *Handler) ListIncidents(c *gin.Context) {
 }
 
 func (h *Handler) GetIncident(c *gin.Context) {
+	claims := middleware.MustClaims(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
 	id := c.Param("id")
 	if id == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "incident id is required"})
 		return
 	}
 
-	incident, err := h.PG.GetIncidentByID(c.Request.Context(), id)
+	incident, err := h.PG.GetIncidentByID(c.Request.Context(), claims.OrganizationID, id)
 	if err != nil {
 		if errors.Is(err, db.ErrIncidentNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "incident not found"})
@@ -140,6 +187,12 @@ func (h *Handler) GetIncident(c *gin.Context) {
 }
 
 func (h *Handler) GetMetrics(c *gin.Context) {
+	claims := middleware.MustClaims(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
 	limit := 50
 	if raw := c.Query("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -150,7 +203,7 @@ func (h *Handler) GetMetrics(c *gin.Context) {
 		limit = parsed
 	}
 
-	metrics, err := h.PG.GetRecentMetrics(c.Request.Context(), limit)
+	metrics, err := h.PG.GetRecentMetrics(c.Request.Context(), claims.OrganizationID, limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get metrics"})
 		return
@@ -162,13 +215,19 @@ func (h *Handler) GetMetrics(c *gin.Context) {
 }
 
 func (h *Handler) ResolveIncident(c *gin.Context) {
+	claims := middleware.MustClaims(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
 	id := c.Param("id")
 	if id == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "incident id is required"})
 		return
 	}
 
-	if err := h.PG.ResolveIncident(c.Request.Context(), id); err != nil {
+	if err := h.PG.ResolveIncident(c.Request.Context(), claims.OrganizationID, id); err != nil {
 		if errors.Is(err, db.ErrIncidentNotOpen) {
 			c.JSON(http.StatusConflict, gin.H{"error": "incident is not open or does not exist"})
 			return
@@ -177,7 +236,7 @@ func (h *Handler) ResolveIncident(c *gin.Context) {
 		return
 	}
 
-	incident, err := h.PG.GetIncidentByID(c.Request.Context(), id)
+	incident, err := h.PG.GetIncidentByID(c.Request.Context(), claims.OrganizationID, id)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"id": id, "status": models.IncidentStatusResolved})
 		return
